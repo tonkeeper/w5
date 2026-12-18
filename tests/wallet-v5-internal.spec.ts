@@ -1,3 +1,10 @@
+import {Blockchain, BlockchainTransaction, SandboxContract} from '@ton/sandbox';
+import { Address, beginCell, Cell, Dictionary, Sender, SendMode, toNano } from '@ton/core';
+import { Opcodes, WalletV5 } from '../wrappers/wallet-v5';
+import '@ton/test-utils';
+import { compile } from '@ton/blueprint';
+import { getSecureRandomBytes, KeyPair, keyPairFromSeed, sign } from '@ton/crypto';
+import { bufferToBigInt, createMsgInternal, disableConsoleError, packAddress, validUntil } from './utils';
 import { Blockchain, BlockchainTransaction, SandboxContract } from '@ton-community/sandbox';
 import { Address, beginCell, Cell, Dictionary, Sender, SendMode, toNano } from 'ton-core';
 import { Opcodes, WalletId, WalletV5 } from '../wrappers/wallet-v5';
@@ -8,28 +15,28 @@ import { bufferToBigInt, createMsgInternal, packAddress, validUntil } from './ut
 import {
     ActionAddExtension,
     ActionRemoveExtension,
-    ActionSendMsg,
-    ActionSetCode,
-    ActionSetData,
+    ActionSendMsg, ActionSetSignatureAuthAllowed,
     packActionsList
 } from './actions';
-import { WalletV4 } from '../wrappers/wallet-v4';
-import { TransactionDescriptionGeneric } from 'ton-core/src/types/TransactionDescription';
-import { TransactionComputeVm } from 'ton-core/src/types/TransactionComputePhase';
+import { TransactionDescriptionGeneric } from '@ton/core/src/types/TransactionDescription';
+import { TransactionComputeVm } from '@ton/core/src/types/TransactionComputePhase';
 import { buildBlockchainLibraries, LibraryDeployer } from '../wrappers/library-deployer';
 import { default as config } from './config';
+import { ActionSetCode, ActionSetData } from './test-only-actions';
+import { TestWallet, WalletIdV5R1, TestWalletFromV5, storeWalletIdV5R1 } from '../wrappers/wallet-v5-test';
 
-const WALLET_ID = new WalletId({ networkGlobalId: -239, workChain: 0, subwalletNumber: 0 });
+let walletId = 0;
 
 describe('Wallet V5 sign auth internal', () => {
     let code: Cell;
 
     beforeAll(async () => {
         code = await compile('wallet_v5');
+        console.log("Code hash:", code.hash().toString('hex'));
     });
 
     let blockchain: Blockchain;
-    let walletV5: SandboxContract<WalletV5>;
+    let walletV5: SandboxContract<TestWallet>;
     let keypair: KeyPair;
     let sender: Sender;
     let seqno: number;
@@ -50,32 +57,38 @@ describe('Wallet V5 sign auth internal', () => {
     });
 
     async function deployOtherWallet(
-        params?: Partial<Parameters<typeof WalletV5.createFromConfig>[0]>
     ) {
         const _keypair = keyPairFromSeed(await getSecureRandomBytes(32));
 
         const _walletV5 = blockchain.openContract(
-            WalletV5.createFromConfig(
+            TestWalletFromV5(
+            WalletV5.create(
                 {
-                    seqno: params?.seqno ?? 0,
-                    walletId: params?.walletId ?? WALLET_ID.serialized,
-                    publicKey: params?.publicKey ?? _keypair.publicKey,
-                    extensions: params?.extensions ?? Dictionary.empty()
+                    walletId: {
+                        networkGlobalId: -239,
+                    },
+                    publicKey: _keypair.publicKey,
                 },
-                LibraryDeployer.exportLibCode(code)
+            )
             )
         );
 
         const deployer = await blockchain.treasury('deployer');
-        const _sender = deployer.getSender();
 
-        const deployResult = await _walletV5.sendDeploy(_sender, toNano('0.05'));
-        return { sender: _sender, walletV5: _walletV5, keypair: _keypair, deployer, deployResult };
+        //const deployResult = await _walletV5.sendDeploy(_sender, toNano('0.05'));
+        const deployResult   = await deployer.send({
+            to: _walletV5.address,
+            value: toNano('0.05'),
+            init: _walletV5.init
+        });
+        return { sender: deployer.getSender(), walletV5: _walletV5, keypair: _keypair, deployer, deployResult };
     }
+
 
     function createBody(actionsList: Cell) {
         const payload = beginCell()
-            .storeUint(WALLET_ID.serialized, 80)
+            .storeUint(Opcodes.auth_signed_internal, 32)
+            .storeUint(walletId, 32)
             .storeUint(validUntil(), 32)
             .storeUint(seqno, 32) // seqno
             .storeSlice(actionsList.beginParse())
@@ -84,8 +97,8 @@ describe('Wallet V5 sign auth internal', () => {
         const signature = sign(payload.hash(), keypair.secretKey);
         seqno++;
         return beginCell()
-            .storeUint(bufferToBigInt(signature), 512)
             .storeSlice(payload.beginParse())
+            .storeUint(bufferToBigInt(signature), 512)
             .endCell();
     }
 
@@ -96,21 +109,32 @@ describe('Wallet V5 sign auth internal', () => {
         keypair = keyPairFromSeed(await getSecureRandomBytes(32));
 
         walletV5 = blockchain.openContract(
-            WalletV5.createFromConfig(
-                {
-                    seqno: 0,
-                    walletId: WALLET_ID.serialized,
-                    publicKey: keypair.publicKey,
-                    extensions: Dictionary.empty()
-                },
-                LibraryDeployer.exportLibCode(code)
+            TestWalletFromV5(
+                WalletV5.create(
+                    {
+                        publicKey: keypair.publicKey,
+                        walletId: {
+                            networkGlobalId: -239,
+                            context: {
+                                workchain: 0,
+                                walletVersion: 'v5r1',
+                                subwalletNumber: 42
+                            }
+                        }
+                    },
+                )
             )
         );
+
 
         const deployer = await blockchain.treasury('deployer');
         sender = deployer.getSender();
 
-        const deployResult = await walletV5.sendDeploy(sender, toNano('0.05'));
+        const deployResult = await deployer.send({
+            to: walletV5.address,
+            value: toNano('0.05'),
+            init: walletV5.init
+        });
 
         expect(deployResult.transactions).toHaveTransaction({
             from: deployer.address,
@@ -118,6 +142,8 @@ describe('Wallet V5 sign auth internal', () => {
             deploy: true,
             success: true
         });
+        // Update to actual wallet id
+        walletId = await walletV5.getWalletId();
 
         seqno = 0;
     });
@@ -138,18 +164,19 @@ describe('Wallet V5 sign auth internal', () => {
 
         const sendTxactionAction = beginCell()
             .storeUint(Opcodes.action_send_msg, 32)
+            .storeInt(SendMode.PAY_GAS_SEPARATELY | SendMode.IGNORE_ERRORS, 8)
             .storeInt(SendMode.PAY_GAS_SEPARATELY + SendMode.IGNORE_ERRORS, 8)
             .storeRef(sendTxMsg)
             .endCell();
 
         const actionsList = beginCell()
-            .storeUint(0, 1)
-            .storeRef(
+            .storeMaybeRef(
                 beginCell()
                     .storeRef(beginCell().endCell())
                     .storeSlice(sendTxactionAction.beginParse())
                     .endCell()
             )
+            .storeUint(0, 1) // no other actions
             .endCell();
 
         if (config.microscope)
@@ -201,13 +228,13 @@ describe('Wallet V5 sign auth internal', () => {
         const testExtension = Address.parse('EQAvDfWFG0oYX19jwNDNBBL1rKNT9XfaGP9HyTb5nb2Eml6y');
 
         const addExtensionAction = beginCell()
-            .storeUint(Opcodes.action_extended_add_extension, 32)
+            .storeUint(Opcodes.action_extended_add_extension, 8)
             .storeAddress(testExtension)
             .endCell();
 
         const actionsList = beginCell()
+            .storeUint(0, 1) // no c5 actions
             .storeUint(1, 1)
-            .storeRef(beginCell().storeUint(0, 1).storeRef(beginCell().endCell()).endCell())
             .storeSlice(addExtensionAction.beginParse())
             .endCell();
 
@@ -222,14 +249,14 @@ describe('Wallet V5 sign auth internal', () => {
         const extensions = await walletV5.getExtensions();
         const extensionsDict = Dictionary.loadDirect(
             Dictionary.Keys.BigUint(256),
-            Dictionary.Values.BigInt(8),
+            Dictionary.Values.BigInt(1),
             extensions
         );
 
         expect(extensionsDict.size).toEqual(1);
 
         const storedWC = extensionsDict.get(packAddress(testExtension));
-        expect(storedWC).toEqual(BigInt(testExtension.workChain));
+        expect(storedWC).toEqual(-1n);
     });
 
     it('Send two transfers', async () => {
@@ -283,7 +310,7 @@ describe('Wallet V5 sign auth internal', () => {
     });
 
     it('Add two extensions and do a transfer', async () => {
-        const testExtension1 = Address.parse('Ef82pT4d8T7TyRsjW2BpGpGYga-lMA4JjQb4D2tc1PXMX28X');
+        const testExtension1 = Address.parse('EQA2pT4d8T7TyRsjW2BpGpGYga-lMA4JjQb4D2tc1PXMX5Bf');
         const testExtension2 = Address.parse('EQCgYDKqfTh7zVj9BQwOIPs4SuOhM7wnIjb6bdtM2AJf_Z9G');
 
         const testReceiver = Address.parse('EQAvDfWFG0oYX19jwNDNBBL1rKNT9XfaGP9HyTb5nb2Eml6y');
@@ -319,17 +346,17 @@ describe('Wallet V5 sign auth internal', () => {
 
         const extensionsDict = Dictionary.loadDirect(
             Dictionary.Keys.BigUint(256),
-            Dictionary.Values.BigInt(8),
+            Dictionary.Values.BigInt(1),
             await walletV5.getExtensions()
         );
 
         expect(extensionsDict.size).toEqual(2);
 
         expect(extensionsDict.get(packAddress(testExtension1))).toEqual(
-            BigInt(testExtension1.workChain)
+            -1n
         );
         expect(extensionsDict.get(packAddress(testExtension2))).toEqual(
-            BigInt(testExtension2.workChain)
+            -1n
         );
     });
 
@@ -445,12 +472,12 @@ describe('Wallet V5 sign auth internal', () => {
         });
         const extensionsDict1 = Dictionary.loadDirect(
             Dictionary.Keys.BigUint(256),
-            Dictionary.Values.BigInt(8),
+            Dictionary.Values.BigInt(1),
             await walletV5.getExtensions()
         );
         expect(extensionsDict1.size).toEqual(1);
         expect(extensionsDict1.get(packAddress(testExtension))).toEqual(
-            BigInt(testExtension.workChain)
+            -1n
         );
 
         const actionsList2 = packActionsList([new ActionRemoveExtension(testExtension)]);
@@ -460,7 +487,7 @@ describe('Wallet V5 sign auth internal', () => {
         });
         const extensionsDict2 = Dictionary.loadDirect(
             Dictionary.Keys.BigUint(256),
-            Dictionary.Values.BigInt(8),
+            Dictionary.Values.BigInt(1),
             await walletV5.getExtensions()
         );
 
@@ -471,24 +498,24 @@ describe('Wallet V5 sign auth internal', () => {
         accountForGas(receipt2.transactions);
     });
 
-    it('Change code and data to wallet v4', async () => {
-        const code_v4 = await compile('wallet_v4');
-        const data_v4 = beginCell()
-            .storeUint(0, 32)
-            .storeUint(0, 32)
-            .storeBuffer(keypair.publicKey, 32)
-            .storeDict(Dictionary.empty())
-            .endCell();
+    it('Should fail SetData action', async () => {
+        const cell = beginCell().endCell();
 
         const actionsList = packActionsList([
-            new ActionSetData(data_v4),
-            new ActionSetCode(code_v4)
+            new ActionSetData(cell)
         ]);
-        const receipt1 = await walletV5.sendInternalSignedMessage(sender, {
+        const receipt = await walletV5.sendInternalSignedMessage(sender, {
             value: toNano(0.1),
             body: createBody(actionsList)
         });
 
+        expect(
+            (
+                (receipt.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).exitCode
+        ).toEqual(141);
+    });
         accountForGas(receipt1.transactions);
 
         const walletV4 = blockchain.openContract(WalletV4.createFromAddress(walletV5.address));
@@ -530,18 +557,23 @@ describe('Wallet V5 sign auth internal', () => {
             .storeSlice(mesagesCell.beginParse())
             .endCell();
 
-        const signature = sign(payload.hash(), keypair.secretKey);
-        const body = beginCell()
-            .storeUint(bufferToBigInt(signature), 512)
-            .storeSlice(payload.beginParse())
-            .endCell();
+    it('Should fail SetCode action', async () => {
+        const cell = beginCell().endCell();
 
-        const receipt = await walletV4.sendExternalSignedMessage(body);
-        expect(receipt.transactions).toHaveTransaction({
-            from: walletV5.address,
-            to: testReceiver,
-            value: forwardValue
+        const actionsList = packActionsList([
+            new ActionSetCode(cell)
+        ]);
+        const receipt = await walletV5.sendInternalSignedMessage(sender, {
+            value: toNano(0.1),
+            body: createBody(actionsList)
         });
+
+        expect(
+            (
+                (receipt.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).exitCode
+        ).toEqual(9);
     });
 
     it('Should fail adding existing extension', async () => {
@@ -554,12 +586,12 @@ describe('Wallet V5 sign auth internal', () => {
         });
         const extensionsDict1 = Dictionary.loadDirect(
             Dictionary.Keys.BigUint(256),
-            Dictionary.Values.BigInt(8),
+            Dictionary.Values.BigInt(1),
             await walletV5.getExtensions()
         );
         expect(extensionsDict1.size).toEqual(1);
         expect(extensionsDict1.get(packAddress(testExtension))).toEqual(
-            BigInt(testExtension.workChain)
+            -1n
         );
 
         const actionsList2 = packActionsList([new ActionAddExtension(testExtension)]);
@@ -573,16 +605,16 @@ describe('Wallet V5 sign auth internal', () => {
                 (receipt.transactions[1].description as TransactionDescriptionGeneric)
                     .computePhase as TransactionComputeVm
             ).exitCode
-        ).toEqual(39);
+        ).toEqual(139);
 
         const extensionsDict2 = Dictionary.loadDirect(
             Dictionary.Keys.BigUint(256),
-            Dictionary.Values.BigInt(8),
+            Dictionary.Values.BigInt(1),
             await walletV5.getExtensions()
         );
         expect(extensionsDict2.size).toEqual(1);
         expect(extensionsDict2.get(packAddress(testExtension))).toEqual(
-            BigInt(testExtension.workChain)
+            -1n
         );
     });
 
@@ -600,11 +632,11 @@ describe('Wallet V5 sign auth internal', () => {
                 (receipt.transactions[1].description as TransactionDescriptionGeneric)
                     .computePhase as TransactionComputeVm
             ).exitCode
-        ).toEqual(40);
+        ).toEqual(140);
 
         const extensionsDict = Dictionary.loadDirect(
             Dictionary.Keys.BigUint(256),
-            Dictionary.Values.BigInt(8),
+            Dictionary.Values.BigInt(1),
             await walletV5.getExtensions()
         );
         expect(extensionsDict.size).toEqual(0);
@@ -624,14 +656,15 @@ describe('Wallet V5 sign auth internal', () => {
         const vu = validUntil();
 
         const payload = beginCell()
-            .storeUint(WALLET_ID.serialized, 80)
+            .storeUint(Opcodes.auth_signed_internal, 32)
+            .storeUint(walletId, 32)
             .storeUint(vu, 32)
             .storeUint(seqno, 32) // seqno
             .storeSlice(actionsList.beginParse())
             .endCell();
 
         const fakePayload = beginCell()
-            .storeUint(WALLET_ID.serialized, 80)
+            .storeUint(walletId, 32)
             .storeUint(vu, 32)
             .storeUint(seqno + 1, 32) // seqno
             .storeSlice(actionsList.beginParse())
@@ -639,8 +672,8 @@ describe('Wallet V5 sign auth internal', () => {
 
         const signature = sign(fakePayload.hash(), keypair.secretKey);
         const body = beginCell()
-            .storeUint(bufferToBigInt(signature), 512)
             .storeSlice(payload.beginParse())
+            .storeUint(bufferToBigInt(signature), 512)
             .endCell();
 
         const receipt = await walletV5.sendInternalSignedMessage(sender, {
@@ -653,7 +686,7 @@ describe('Wallet V5 sign auth internal', () => {
                 (receipt.transactions[1].description as TransactionDescriptionGeneric)
                     .computePhase as TransactionComputeVm
             ).exitCode
-        ).toEqual(35);
+        ).toEqual(0);
 
         expect(receipt.transactions).not.toHaveTransaction({
             from: walletV5.address,
@@ -677,7 +710,8 @@ describe('Wallet V5 sign auth internal', () => {
         ]);
 
         const payload = beginCell()
-            .storeUint(WALLET_ID.serialized, 80)
+            .storeUint(Opcodes.auth_signed_internal, 32)
+            .storeUint(walletId, 32)
             .storeUint(validUntil(), 32)
             .storeUint(seqno, 32) // seqno
             .storeSlice(actionsList.beginParse())
@@ -687,21 +721,28 @@ describe('Wallet V5 sign auth internal', () => {
 
         const signature = sign(payload.hash(), fakeKeypair.secretKey);
         const body = beginCell()
-            .storeUint(bufferToBigInt(signature), 512)
             .storeSlice(payload.beginParse())
+            .storeUint(bufferToBigInt(signature), 512)
             .endCell();
 
         const receipt = await walletV5.sendInternalSignedMessage(sender, {
             value: toNano(0.1),
             body
         });
+        console.debug(
+            'SINGLE WRONG SIGNATURE INTERNAL TRANSFER GAS USED:',
+            (
+                (receipt.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).gasUsed
+        );
 
         expect(
             (
                 (receipt.transactions[1].description as TransactionDescriptionGeneric)
                     .computePhase as TransactionComputeVm
             ).exitCode
-        ).toEqual(35);
+        ).toEqual(0);
 
         expect(receipt.transactions).not.toHaveTransaction({
             from: walletV5.address,
@@ -725,7 +766,8 @@ describe('Wallet V5 sign auth internal', () => {
         ]);
 
         const payload = beginCell()
-            .storeUint(WALLET_ID.serialized, 80)
+            .storeUint(Opcodes.auth_signed_internal, 32)
+            .storeUint(walletId, 32)
             .storeUint(validUntil(), 32)
             .storeUint(seqno + 1, 32) // seqno
             .storeSlice(actionsList.beginParse())
@@ -733,8 +775,8 @@ describe('Wallet V5 sign auth internal', () => {
 
         const signature = sign(payload.hash(), keypair.secretKey);
         const body = beginCell()
-            .storeUint(bufferToBigInt(signature), 512)
             .storeSlice(payload.beginParse())
+            .storeUint(bufferToBigInt(signature), 512)
             .endCell();
 
         const receipt = await walletV5.sendInternalSignedMessage(sender, {
@@ -747,7 +789,7 @@ describe('Wallet V5 sign auth internal', () => {
                 (receipt.transactions[1].description as TransactionDescriptionGeneric)
                     .computePhase as TransactionComputeVm
             ).exitCode
-        ).toEqual(33);
+        ).toEqual(133);
 
         expect(receipt.transactions).not.toHaveTransaction({
             from: walletV5.address,
@@ -771,7 +813,8 @@ describe('Wallet V5 sign auth internal', () => {
         ]);
 
         const payload = beginCell()
-            .storeUint(WALLET_ID.serialized, 80)
+            .storeUint(Opcodes.auth_signed_internal, 32)
+            .storeUint(walletId, 32)
             .storeUint(Math.round(Date.now() / 1000) - 600, 32)
             .storeUint(seqno, 32)
             .storeSlice(actionsList.beginParse())
@@ -779,8 +822,8 @@ describe('Wallet V5 sign auth internal', () => {
 
         const signature = sign(payload.hash(), keypair.secretKey);
         const body = beginCell()
-            .storeUint(bufferToBigInt(signature), 512)
             .storeSlice(payload.beginParse())
+            .storeUint(bufferToBigInt(signature), 512)
             .endCell();
 
         const receipt = await walletV5.sendInternalSignedMessage(sender, {
@@ -793,7 +836,7 @@ describe('Wallet V5 sign auth internal', () => {
                 (receipt.transactions[1].description as TransactionDescriptionGeneric)
                     .computePhase as TransactionComputeVm
             ).exitCode
-        ).toEqual(36);
+        ).toEqual(136);
 
         expect(receipt.transactions).not.toHaveTransaction({
             from: walletV5.address,
@@ -817,7 +860,14 @@ describe('Wallet V5 sign auth internal', () => {
         ]);
 
         const payload = beginCell()
-            .storeUint(new WalletId({ ...WALLET_ID, subwalletNumber: 1 }).serialized, 80)
+            .storeUint(Opcodes.auth_signed_internal, 32)
+            .store(storeWalletIdV5R1({networkGlobalId: -239,
+                                     context: {
+                                         workchain: 0,
+                                         walletVersion: 'v5r1',
+                                         subwalletNumber: 1
+                                     }
+            }))
             .storeUint(validUntil(), 32)
             .storeUint(seqno, 32)
             .storeSlice(actionsList.beginParse())
@@ -825,8 +875,8 @@ describe('Wallet V5 sign auth internal', () => {
 
         const signature = sign(payload.hash(), keypair.secretKey);
         const body = beginCell()
-            .storeUint(bufferToBigInt(signature), 512)
             .storeSlice(payload.beginParse())
+            .storeUint(bufferToBigInt(signature), 512)
             .endCell();
 
         const receipt = await walletV5.sendInternalSignedMessage(sender, {
@@ -839,7 +889,7 @@ describe('Wallet V5 sign auth internal', () => {
                 (receipt.transactions[1].description as TransactionDescriptionGeneric)
                     .computePhase as TransactionComputeVm
             ).exitCode
-        ).toEqual(34);
+        ).toEqual(134);
 
         expect(receipt.transactions).not.toHaveTransaction({
             from: walletV5.address,
@@ -862,8 +912,9 @@ describe('Wallet V5 sign auth internal', () => {
             new ActionSendMsg(SendMode.PAY_GAS_SEPARATELY + SendMode.IGNORE_ERRORS, msg)
         ]);
 
-        const payload = beginCell()
-            .storeUint(WALLET_ID.serialized, 80)
+        const payload = beginCell() // auth_signed used instead of auth_signed_internal
+            .storeUint(Opcodes.auth_signed, 32)
+            .storeUint(walletId, 32)
             .storeUint(validUntil(), 32)
             .storeUint(seqno, 32)
             .storeSlice(actionsList.beginParse())
@@ -871,14 +922,15 @@ describe('Wallet V5 sign auth internal', () => {
 
         const signature = sign(payload.hash(), keypair.secretKey);
         const body = beginCell()
-            .storeUint(bufferToBigInt(signature), 512)
             .storeSlice(payload.beginParse())
+            .storeUint(bufferToBigInt(signature), 512)
             .endCell();
 
+        const receipt = await walletV5.sendInternalSignedMessage(sender, {
         const receipt = await walletV5.sendInternal(sender, {
             sendMode: SendMode.PAY_GAS_SEPARATELY + SendMode.IGNORE_ERRORS,
             value: toNano(0.1),
-            body: beginCell().storeUint(1111, 32).storeSlice(body.beginParse()).endCell()
+            body: beginCell().storeSlice(body.beginParse()).endCell()
         });
 
         expect(receipt.transactions.length).toEqual(2);
@@ -902,6 +954,7 @@ describe('Wallet V5 sign auth internal', () => {
     });
 
     it('Should skip message if auth kind not given', async () => {
+        const receipt = await walletV5.sendInternalSignedMessage(sender, {
         const receipt = await walletV5.sendInternal(sender, {
             sendMode: SendMode.PAY_GAS_SEPARATELY + SendMode.IGNORE_ERRORS,
             value: toNano(0.1),
@@ -918,7 +971,43 @@ describe('Wallet V5 sign auth internal', () => {
         ).toEqual(0);
     });
 
+    it('Should not revert on short "sint" messages', async () => {
+        const receipt = await walletV5.sendInternalSignedMessage(sender, {
+            value: toNano(0.1),
+            body: beginCell().storeUint(Opcodes.auth_signed_internal, 32).endCell()
+        });
+
+        expect(receipt.transactions.length).toEqual(2);
+
+        expect(
+            (
+                (receipt.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).exitCode
+        ).toEqual(0);
+    });
+
+    it('Should not revert on long incorrect "sint" messages', async () => {
+        const receipt = await walletV5.sendInternalSignedMessage(sender, {
+            value: toNano(0.1),
+            body: beginCell()
+                .storeUint(Opcodes.auth_signed_internal, 32)
+                .storeUint(0, 657)
+                .endCell()
+        });
+
+        expect(receipt.transactions.length).toEqual(2);
+
+        expect(
+            (
+                (receipt.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).exitCode
+        ).toEqual(0);
+    });
+
     it('Should skip message with simple text comment', async () => {
+        const receipt = await walletV5.sendInternalSignedMessage(sender, {
         const receipt = await walletV5.sendInternal(sender, {
             sendMode: SendMode.PAY_GAS_SEPARATELY + SendMode.IGNORE_ERRORS,
             value: toNano(0.1),
@@ -933,6 +1022,437 @@ describe('Wallet V5 sign auth internal', () => {
                     .computePhase as TransactionComputeVm
             ).exitCode
         ).toEqual(0);
+
+        console.debug(
+            'SINGLE SIMPLE INTERNAL TRANSFER GAS USED:',
+            (
+                (receipt.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).gasUsed
+        );
+    });
+
+    it('Should skip message with longer text comment', async () => {
+        const receipt = await walletV5.sendInternalSignedMessage(sender, {
+            value: toNano(0.1),
+            body: beginCell().storeUint(0, 32).storeStringTail('Hello world'.repeat(20)).endCell()
+        });
+
+        expect(receipt.transactions.length).toEqual(2);
+
+        expect(
+            (
+                (receipt.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).exitCode
+        ).toEqual(0);
+
+        console.debug(
+            'SINGLE LONGER SIMPLE INTERNAL TRANSFER GAS USED:',
+            (
+                (receipt.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).gasUsed
+        );
+    });
+
+    it('Should fail disallowing signature auth with no exts', async () => {
+        const actionsList = packActionsList([
+            new ActionAddExtension(sender.address!)
+        ]);
+
+        const res = await walletV5.sendInternalSignedMessage(sender, {
+            value: toNano(0.1),
+            body: createBody(actionsList)
+        });
+
+        const receipt = await walletV5.sendInternalMessageFromExtension(sender, {
+            value: toNano('0.1'),
+            body: packActionsList([
+                new ActionRemoveExtension(sender.address!),
+                new ActionSetSignatureAuthAllowed(false)
+            ])
+        });
+
+        expect(receipt.transactions.length).toEqual(3); // sender_wallet -> wallet_v5 -> bounced
+
+        expect(
+            (
+                (receipt.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).exitCode
+        ).toEqual(142);
+
+        const isSignatureAuthAllowed = await walletV5.getIsSecretKeyAuthEnabled();
+        expect(isSignatureAuthAllowed).toEqual(true);
+    });
+
+    it('Should fail allowing signature auth when allowed', async () => {
+        await walletV5.sendInternalSignedMessage(sender, {
+            value: toNano(0.1),
+            body: createBody(packActionsList([
+                new ActionAddExtension(sender.address!)
+            ]))
+        });
+
+        const actionsList = packActionsList([
+            new ActionSetSignatureAuthAllowed(true)
+        ]);
+
+        const receipt = await walletV5.sendInternalMessageFromExtension(sender, {
+            value: toNano('0.1'),
+            body: actionsList
+        });
+
+        expect(receipt.transactions.length).toEqual(3); // sender_wallet -> wallet_v5 -> bounced
+
+        expect(
+            (
+                (receipt.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).exitCode
+        ).toEqual(143);
+
+        const isSignatureAuthAllowed = await walletV5.getIsSecretKeyAuthEnabled();
+        expect(isSignatureAuthAllowed).toEqual(true);
+    });
+
+    it('Should add ext and disallow signature auth', async () => {
+        await walletV5.sendInternalSignedMessage(sender, {
+            value: toNano(0.1),
+            body: createBody(packActionsList([
+                new ActionAddExtension(sender.address!)
+            ]))
+        });
+
+        const testExtension = Address.parse('EQAvDfWFG0oYX19jwNDNBBL1rKNT9XfaGP9HyTb5nb2Eml6y');
+
+        const actionsList = packActionsList([
+            new ActionAddExtension(testExtension),
+            new ActionSetSignatureAuthAllowed(false)
+        ]);
+
+        const receipt = await walletV5.sendInternalMessageFromExtension(sender, {
+            value: toNano('0.1'),
+            body: actionsList
+        });
+
+        expect(receipt.transactions.length).toEqual(2);
+
+        accountForGas(receipt.transactions);
+
+        const extensionsDict = Dictionary.loadDirect(
+            Dictionary.Keys.BigUint(256),
+            Dictionary.Values.BigInt(1),
+            await walletV5.getExtensions()
+        );
+
+        expect(extensionsDict.size).toEqual(2);
+
+        expect(extensionsDict.get(packAddress(testExtension))).toEqual(
+            -1n
+        );
+
+        expect(
+            (
+                (receipt.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).exitCode
+        ).toEqual(0);
+
+        const isSignatureAuthAllowed = await walletV5.getIsSecretKeyAuthEnabled();
+        expect(isSignatureAuthAllowed).toEqual(false);
+
+        const contract_seqno = await walletV5.getSeqno();
+        expect(contract_seqno).toEqual(seqno);
+    });
+
+    it('Should add ext and disallow signature auth in separate txs', async () => {
+        await walletV5.sendInternalSignedMessage(sender, {
+            value: toNano(0.1),
+            body: createBody(packActionsList([
+                new ActionAddExtension(sender.address!)
+            ]))
+        });
+
+        const testExtension = Address.parse('EQAvDfWFG0oYX19jwNDNBBL1rKNT9XfaGP9HyTb5nb2Eml6y');
+
+        const actionsList = packActionsList([
+            new ActionAddExtension(testExtension)
+        ]);
+
+        const receipt = await walletV5.sendInternalMessageFromExtension(sender, {
+            value: toNano('0.1'),
+            body: actionsList
+        });
+
+        expect(receipt.transactions.length).toEqual(2);
+
+        accountForGas(receipt.transactions);
+
+        const extensionsDict = Dictionary.loadDirect(
+            Dictionary.Keys.BigUint(256),
+            Dictionary.Values.BigInt(1),
+            await walletV5.getExtensions()
+        );
+
+        expect(extensionsDict.size).toEqual(2);
+
+        expect(extensionsDict.get(packAddress(testExtension))).toEqual(
+            -1n
+        );
+
+        expect(
+            (
+                (receipt.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).exitCode
+        ).toEqual(0);
+
+        const isSignatureAuthAllowed = await walletV5.getIsSecretKeyAuthEnabled();
+        expect(isSignatureAuthAllowed).toEqual(true);
+
+        const actionsList2 = packActionsList([
+            new ActionSetSignatureAuthAllowed(false)
+        ]);
+
+        const receipt2 = await walletV5.sendInternalMessageFromExtension(sender, {
+            value: toNano('0.1'),
+            body: actionsList2
+        });
+
+        expect(receipt2.transactions.length).toEqual(2);
+
+        accountForGas(receipt2.transactions);
+
+        expect(
+            (
+                (receipt2.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).exitCode
+        ).toEqual(0);
+
+        const isSignatureAuthAllowed2 = await walletV5.getIsSecretKeyAuthEnabled();
+        expect(isSignatureAuthAllowed2).toEqual(false);
+
+        const contract_seqno = await walletV5.getSeqno();
+        expect(contract_seqno).toEqual(seqno);
+    });
+
+    it('Should add ext, disallow sign, allow sign, remove ext in one tx; send in other', async () => {
+        await walletV5.sendInternalSignedMessage(sender, {
+            value: toNano(0.1),
+            body: createBody(packActionsList([
+                new ActionAddExtension(sender.address!)
+            ]))
+        });
+
+        const testExtension = Address.parse('EQAvDfWFG0oYX19jwNDNBBL1rKNT9XfaGP9HyTb5nb2Eml6y');
+
+        const actionsList = packActionsList([
+            new ActionAddExtension(testExtension),
+            new ActionSetSignatureAuthAllowed(false),
+            new ActionSetSignatureAuthAllowed(true),
+            new ActionRemoveExtension(testExtension),
+        ]);
+        const receipt = await walletV5.sendInternalMessageFromExtension(sender, {
+            value: toNano('0.1'),
+            body: actionsList
+        });
+
+        expect(receipt.transactions.length).toEqual(2);
+        accountForGas(receipt.transactions);
+
+        expect(
+            (
+                (receipt.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).exitCode
+        ).toEqual(0);
+
+        const isSignatureAuthAllowed = await walletV5.getIsSecretKeyAuthEnabled();
+        expect(isSignatureAuthAllowed).toEqual(true);
+
+        const contract_seqno = await walletV5.getSeqno();
+        expect(contract_seqno).toEqual(seqno);
+
+        const testReceiver = Address.parse('EQAvDfWFG0oYX19jwNDNBBL1rKNT9XfaGP9HyTb5nb2Eml6y');
+        const forwardValue = toNano(0.001);
+
+        const receiverBalanceBefore = (await blockchain.getContract(testReceiver)).balance;
+
+        const msg = createMsgInternal({ dest: testReceiver, value: forwardValue });
+
+        const actionsList2 = packActionsList([
+            new ActionSendMsg(SendMode.PAY_GAS_SEPARATELY, msg)
+        ]);
+
+        const receipt2 = await walletV5.sendInternalSignedMessage(sender, {
+            value: toNano(0.1),
+            body: createBody(actionsList2)
+        });
+
+        expect(receipt2.transactions.length).toEqual(3);
+        accountForGas(receipt2.transactions);
+
+        expect(receipt2.transactions).toHaveTransaction({
+            from: walletV5.address,
+            to: testReceiver,
+            value: forwardValue
+        });
+
+        const fee = receipt2.transactions[2].totalFees.coins;
+        const receiverBalanceAfter = (await blockchain.getContract(testReceiver)).balance;
+        expect(receiverBalanceAfter).toEqual(receiverBalanceBefore + forwardValue - fee);
+    });
+
+    it('Should fail removing last extension with signature auth disabled', async () => {
+        await walletV5.sendInternalSignedMessage(sender, {
+            value: toNano(0.1),
+            body: createBody(packActionsList([
+                new ActionAddExtension(sender.address!)
+            ]))
+        });
+
+        const testExtension = Address.parse('EQAvDfWFG0oYX19jwNDNBBL1rKNT9XfaGP9HyTb5nb2Eml6y');
+
+        const actionsList = packActionsList([
+            new ActionAddExtension(testExtension),
+            new ActionSetSignatureAuthAllowed(false),
+            new ActionRemoveExtension(testExtension),
+            new ActionRemoveExtension(sender.address!)
+        ]);
+
+        const receipt = await walletV5.sendInternalMessageFromExtension(sender, {
+            value: toNano('0.1'),
+            body: actionsList
+        });
+
+        expect(receipt.transactions.length).toEqual(3); // sender_wallet -> wallet_v5 -> bounced
+        accountForGas(receipt.transactions);
+
+        expect(
+            (
+                (receipt.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).exitCode
+        ).toEqual(144);
+
+        const isSignatureAuthAllowed = await walletV5.getIsSecretKeyAuthEnabled();
+        expect(isSignatureAuthAllowed).toEqual(true);
+    });
+
+    it('Should fail disallowing signature auth twice in tx', async () => {
+        await walletV5.sendInternalSignedMessage(sender, {
+            value: toNano(0.1),
+            body: createBody(packActionsList([
+                new ActionAddExtension(sender.address!)
+            ]))
+        });
+
+        const testExtension = Address.parse('EQAvDfWFG0oYX19jwNDNBBL1rKNT9XfaGP9HyTb5nb2Eml6y');
+
+        const actionsList = packActionsList([
+            new ActionAddExtension(testExtension),
+            new ActionSetSignatureAuthAllowed(false),
+            new ActionSetSignatureAuthAllowed(false)
+        ]);
+
+        const receipt = await walletV5.sendInternalMessageFromExtension(sender, {
+            value: toNano('0.1'),
+            body: actionsList
+        });
+
+        expect(receipt.transactions.length).toEqual(3); // sender_wallet -> wallet_v5 -> bounced
+        accountForGas(receipt.transactions);
+
+        expect(
+            (
+                (receipt.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).exitCode
+        ).toEqual(143);
+
+        const isSignatureAuthAllowed = await walletV5.getIsSecretKeyAuthEnabled();
+        expect(isSignatureAuthAllowed).toEqual(true); // throw when handling, packet is dropped
+    });
+
+    it('Should add ext, disallow sig auth; fail different signed tx', async () => {
+        await walletV5.sendInternalSignedMessage(sender, {
+            value: toNano(0.1),
+            body: createBody(packActionsList([
+                new ActionAddExtension(sender.address!)
+            ]))
+        });
+
+        const testExtension = Address.parse('EQAvDfWFG0oYX19jwNDNBBL1rKNT9XfaGP9HyTb5nb2Eml6y');
+
+        const actionsList = packActionsList([
+            new ActionAddExtension(testExtension),
+            new ActionSetSignatureAuthAllowed(false)
+        ]);
+
+        const receipt = await walletV5.sendInternalMessageFromExtension(sender, {
+            value: toNano('0.1'),
+            body: actionsList
+        });
+
+        expect(receipt.transactions.length).toEqual(2);
+        accountForGas(receipt.transactions);
+
+        const extensionsDict = Dictionary.loadDirect(
+            Dictionary.Keys.BigUint(256),
+            Dictionary.Values.BigInt(1),
+            await walletV5.getExtensions()
+        );
+
+        expect(extensionsDict.size).toEqual(2);
+
+        expect(extensionsDict.get(packAddress(testExtension))).toEqual(
+            -1n
+        );
+
+        expect(
+            (
+                (receipt.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).exitCode
+        ).toEqual(0);
+
+        const isSignatureAuthAllowed = await walletV5.getIsSecretKeyAuthEnabled();
+        expect(isSignatureAuthAllowed).toEqual(false);
+
+        const contract_seqno = await walletV5.getSeqno();
+        expect(contract_seqno).toEqual(seqno);
+
+        const testReceiver = Address.parse('EQAvDfWFG0oYX19jwNDNBBL1rKNT9XfaGP9HyTb5nb2Eml6y');
+        const forwardValue = toNano(0.001);
+
+        const receiverBalanceBefore = (await blockchain.getContract(testReceiver)).balance;
+        const msg = createMsgInternal({ dest: testReceiver, value: forwardValue });
+        const actionsList2 = packActionsList([new ActionSendMsg(SendMode.PAY_GAS_SEPARATELY, msg)]);
+
+        const receipt2 = await walletV5.sendInternalSignedMessage(sender, {
+            value: toNano(0.1),
+            body: createBody(actionsList2)
+        });
+
+        expect(
+            (
+                (receipt2.transactions[1].description as TransactionDescriptionGeneric)
+                    .computePhase as TransactionComputeVm
+            ).exitCode
+        ).toEqual(132);
+
+        expect(receipt2.transactions).not.toHaveTransaction({
+            from: walletV5.address,
+            to: testReceiver,
+            value: forwardValue
+        });
+
+        const receiverBalanceAfter = (await blockchain.getContract(testReceiver)).balance;
+
+        expect(receiverBalanceAfter).toEqual(receiverBalanceBefore);
     });
 
     it('Should throw is actions list contains send_raw_msg without IGNORE_ERRORS flag', async () => {
